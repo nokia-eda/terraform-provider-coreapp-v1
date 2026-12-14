@@ -22,12 +22,16 @@ description: |-
 
 ### Optional
 
+> **NOTE**: [Write-only arguments](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments) are supported in Terraform 1.11 and later.
+
 - `alarms` (Attributes) (see [below for nested schema](#nestedatt--alarms))
 - `api_version` (String)
 - `deviations` (Attributes) (see [below for nested schema](#nestedatt--deviations))
 - `kind` (String)
 - `name` (String) name of the NodeProfile
 - `namespace` (String) the namespace scope in which to operate
+- `onboarding_password_wo` (String, Sensitive, [Write-only](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments)) Write-only onboarding password, sent to EDA as `spec.onboarding_password` and never stored in the plan or the state; requires Terraform or OpenTofu 1.11 or later. Change `onboarding_password_wo_version` to send a new value. Conflicts with `spec.onboarding_password`.
+- `onboarding_password_wo_version` (Number) Version of `onboarding_password_wo`, required with it: Terraform does not store the write-only value, so changing this version is what updates the onboarding password in EDA.
 - `status` (Attributes) (see [below for nested schema](#nestedatt--status))
 
 <a id="nestedatt--metadata"></a>
@@ -63,7 +67,7 @@ Optional:
 - `images` (Attributes List) URLs hosting software images for bootstrapping TopoNodes referencing this NodeProfile. (see [below for nested schema](#nestedatt--spec--images))
 - `license` (String) ConfigMap containing a license for TopoNodes referencing this NodeProfile.
 - `llm_db` (String) URL containing LLDB  to use when interacting with LLM-DB and OpenAI for query autocompletion, e.g. http://eda-asvr/llmdb/ce-llm-db-srlinux-24.7.1.tar.gz.
-- `onboarding_password` (String, Sensitive) The password to use when onboarding TopoNodes referencing this NodeProfile, e.g. admin.
+- `onboarding_password` (String, Sensitive) The password to use when onboarding TopoNodes referencing this NodeProfile, e.g. admin. Terraform stores it in the state; `onboarding_password_wo` keeps it out, and conflicts with it.
 - `onboarding_username` (String) The username to use when onboarding TopoNodes referencing this NodeProfile, e.g. admin.
 - `platform_path` (String) JSPath to use for retrieving the version string from TopoNodes referencing this NodeProfile, e.g. .platform.chassis.type.
 - `port` (Number) Port used to establish a connection to the TopoNode, e.g. 57400.

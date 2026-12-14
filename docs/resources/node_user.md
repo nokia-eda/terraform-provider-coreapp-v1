@@ -23,12 +23,16 @@ Additionally a NodeUser is referenced by a NodeProfile to indicate how NPP shoul
 
 ### Optional
 
+> **NOTE**: [Write-only arguments](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments) are supported in Terraform 1.11 and later.
+
 - `alarms` (Attributes) (see [below for nested schema](#nestedatt--alarms))
 - `api_version` (String)
 - `deviations` (Attributes) (see [below for nested schema](#nestedatt--deviations))
 - `kind` (String)
 - `name` (String) name of the NodeUser
 - `namespace` (String) the namespace scope in which to operate
+- `password_wo` (String, Sensitive, [Write-only](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments)) Write-only password for this user, sent to EDA as `spec.password` and never stored in the plan or the state; requires Terraform or OpenTofu 1.11 or later. Change `password_wo_version` to send a new value. Exactly one of `spec.password` and `password_wo` is required.
+- `password_wo_version` (Number) Version of `password_wo`, required with it: Terraform does not store the write-only value, so changing this version is what updates the password in EDA.
 - `status` (Attributes) Deployment status of this NodeUser. (see [below for nested schema](#nestedatt--status))
 
 <a id="nestedatt--metadata"></a>
@@ -51,10 +55,10 @@ Optional:
 Required:
 
 - `group_bindings` (Attributes List) Matching of this user to node-specific permissions via groups. (see [below for nested schema](#nestedatt--spec--group_bindings))
-- `password` (String, Sensitive) Password for this user.
 
 Optional:
 
+- `password` (String, Sensitive) Password for this user. Terraform stores it in the state; `password_wo` keeps it out. Exactly one of `spec.password` and `password_wo` is required.
 - `ssh_public_keys` (List of String) SSH public keys to deploy for the user.
 - `type` (String) Determines whether the user is authenticated locally on the node or remotely through RADIUS or TACACS+. When set to Remote, no configuration is pushed to the node for this user.
 - `username` (String) Name of this user. If not provided, the name of the resource will be used.

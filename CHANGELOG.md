@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Add the write-only `password_wo` argument, with its `password_wo_version`, to the `node_user` resource, and `onboarding_password_wo`, with its `onboarding_password_wo_version`, to the `node_profile` resource: the password is sent to EDA and never stored in the plan or the state. They need Terraform or OpenTofu 1.11 or later; change the version to send a new password. `node_user` `spec.password` is now optional: exactly one of `spec.password` and `password_wo` is required.
+- Mask the `node_user` and `node_profile` passwords in the provider logs, which held them in the request and response dumps.
+
 ## 1.2.0
 
 Initial release of 26.8 support.

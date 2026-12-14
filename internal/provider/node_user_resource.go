@@ -7,8 +7,11 @@ import (
 	"time"
 
 	"github.com/davecgh/go-spew/spew"
+	"github.com/hashicorp/terraform-plugin-framework-validators/resourcevalidator"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-log/tflog"
 	"github.com/nokia/eda/apps/terraform-provider-coreapp/internal/eda/apiclient"
 	"github.com/nokia/eda/apps/terraform-provider-coreapp/internal/resource_node_user"
@@ -23,9 +26,10 @@ const (
 )
 
 var (
-	_ resource.Resource                = (*nodeUserResource)(nil)
-	_ resource.ResourceWithConfigure   = (*nodeUserResource)(nil)
-	_ resource.ResourceWithImportState = (*nodeUserResource)(nil)
+	_ resource.Resource                     = (*nodeUserResource)(nil)
+	_ resource.ResourceWithConfigure        = (*nodeUserResource)(nil)
+	_ resource.ResourceWithConfigValidators = (*nodeUserResource)(nil)
+	_ resource.ResourceWithImportState      = (*nodeUserResource)(nil)
 )
 
 func NewNodeUserResource() resource.Resource {
@@ -36,33 +40,112 @@ type nodeUserResource struct {
 	client *apiclient.EdaApiClient
 }
 
+// nodeUserResourceModel adds the write-only password, which the API does not
+// know, to the generated model: the tfutils conversions get the embedded
+// NodeUserModel only.
+type nodeUserResourceModel struct {
+	resource_node_user.NodeUserModel
+	PasswordWo        types.String `tfsdk:"password_wo"`
+	PasswordWoVersion types.Int64  `tfsdk:"password_wo_version"`
+}
+
+// writeOnly reports whether the password is the write-only one, which the
+// state must not hold: password_wo_version is set with password_wo only.
+func (m *nodeUserResourceModel) writeOnly() bool {
+	return !m.PasswordWoVersion.IsNull()
+}
+
+// clearPassword keeps the password that the API returns out of the state
+// when the write-only password is used.
+func (m *nodeUserResourceModel) clearPassword() {
+	if m.writeOnly() {
+		m.Spec.Password = types.StringNull()
+	}
+}
+
 func (r *nodeUserResource) Metadata(ctx context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
 	resp.TypeName = req.ProviderTypeName + "_node_user"
 }
 
 func (r *nodeUserResource) Schema(ctx context.Context, req resource.SchemaRequest, resp *resource.SchemaResponse) {
-	resp.Schema = resource_node_user.NodeUserResourceSchema(ctx)
+	s := resource_node_user.NodeUserResourceSchema(ctx)
+
+	spec := s.Attributes["spec"].(schema.SingleNestedAttribute)
+	password := spec.Attributes["password"].(schema.StringAttribute)
+	password.Required = false
+	password.Optional = true
+	password.Description = "Password for this user. Terraform stores it in the state; `password_wo` keeps it out. Exactly one of `spec.password` and `password_wo` is required."
+	password.MarkdownDescription = password.Description
+	spec.Attributes["password"] = password
+	s.Attributes["spec"] = spec
+
+	s.Attributes["password_wo"] = schema.StringAttribute{
+		Optional:            true,
+		Sensitive:           true,
+		WriteOnly:           true,
+		Description:         "Write-only password for this user, sent to EDA as `spec.password` and never stored in the plan or the state; requires Terraform or OpenTofu 1.11 or later. Change `password_wo_version` to send a new value. Exactly one of `spec.password` and `password_wo` is required.",
+		MarkdownDescription: "Write-only password for this user, sent to EDA as `spec.password` and never stored in the plan or the state; requires Terraform or OpenTofu 1.11 or later. Change `password_wo_version` to send a new value. Exactly one of `spec.password` and `password_wo` is required.",
+	}
+	s.Attributes["password_wo_version"] = schema.Int64Attribute{
+		Optional:            true,
+		Description:         "Version of `password_wo`, required with it: Terraform does not store the write-only value, so changing this version is what updates the password in EDA.",
+		MarkdownDescription: "Version of `password_wo`, required with it: Terraform does not store the write-only value, so changing this version is what updates the password in EDA.",
+	}
+
+	resp.Schema = s
+}
+
+func (r *nodeUserResource) ConfigValidators(ctx context.Context) []resource.ConfigValidator {
+	return []resource.ConfigValidator{
+		resourcevalidator.ExactlyOneOf(
+			path.MatchRoot("spec").AtName("password"),
+			path.MatchRoot("password_wo"),
+		),
+		resourcevalidator.RequiredTogether(
+			path.MatchRoot("password_wo"),
+			path.MatchRoot("password_wo_version"),
+		),
+	}
+}
+
+// requestBody builds the API request body from the plan, with the
+// write-only password from the configuration.
+func (r *nodeUserResource) requestBody(ctx context.Context, data *nodeUserResourceModel, passwordWo types.String) (map[string]any, error) {
+	// Initialize unknown values with null defaults
+	if err := tfutils.FillMissingValues(ctx, &data.NodeUserModel); err != nil {
+		return nil, fmt.Errorf("filling missing values: %w", err)
+	}
+
+	// Convert Terraform model to API request body
+	reqBody, err := tfutils.ModelToAnyMap(ctx, &data.NodeUserModel)
+	if err != nil {
+		return nil, err
+	}
+
+	if data.writeOnly() {
+		if err := tfutils.SetAt(reqBody, passwordWo.ValueString(), "spec", "password"); err != nil {
+			return nil, err
+		}
+	}
+	return reqBody, nil
 }
 
 func (r *nodeUserResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
-	var data resource_node_user.NodeUserModel
+	var data nodeUserResourceModel
+	var passwordWo types.String
 
-	// Read Terraform plan data into the model
+	// Read Terraform plan data into the model, and the write-only password,
+	// which only the configuration holds
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &data)...)
+	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("password_wo"), &passwordWo)...)
 
 	if resp.Diagnostics.HasError() {
 		return
 	}
 
-	// Initialize unknown values with null defaults
-	err := tfutils.FillMissingValues(ctx, &data)
-	if err != nil {
-		resp.Diagnostics.AddError("Error filling missing values", err.Error())
-		return
-	}
+	ctx = tfutils.MaskSecrets(ctx, data.Spec.Password.ValueString(), passwordWo.ValueString())
 
-	// Convert Terraform model to API request body
-	reqBody, err := tfutils.ModelToAnyMap(ctx, &data)
+	reqBody, err := r.requestBody(ctx, &data, passwordWo)
 	if err != nil {
 		resp.Diagnostics.AddError("Error building request", err.Error())
 		return
@@ -93,17 +176,19 @@ func (r *nodeUserResource) Create(ctx context.Context, req resource.CreateReques
 	}
 
 	// Convert API response to Terraform model
-	err = tfutils.AnyMapToModel(ctx, result, &data)
+	err = tfutils.AnyMapToModel(ctx, result, &data.NodeUserModel)
 	if err != nil {
 		resp.Diagnostics.AddError("Failed to build response from API result", err.Error())
 		return
 	}
+	data.clearPassword()
+
 	// Save created data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, data)...)
 }
 
 func (r *nodeUserResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
-	var data resource_node_user.NodeUserModel
+	var data nodeUserResourceModel
 
 	// Read Terraform prior state data into the model
 	resp.Diagnostics.Append(req.State.Get(ctx, &data)...)
@@ -111,6 +196,8 @@ func (r *nodeUserResource) Read(ctx context.Context, req resource.ReadRequest, r
 	if resp.Diagnostics.HasError() {
 		return
 	}
+
+	ctx = tfutils.MaskSecrets(ctx, data.Spec.Password.ValueString())
 
 	// Read API call logic
 	tflog.Info(ctx, "Read()::API request", map[string]any{
@@ -126,6 +213,8 @@ func (r *nodeUserResource) Read(ctx context.Context, req resource.ReadRequest, r
 		"name":      tfutils.StringValue(data.Metadata.Name),
 	}, &result)
 
+	ctx = tfutils.MaskSecrets(ctx, tfutils.StringAt(result, "spec", "password"))
+
 	tflog.Info(ctx, "Read()::API returned", map[string]any{
 		"path":      read_rs_nodeUser,
 		"result":    spew.Sdump(result),
@@ -138,33 +227,34 @@ func (r *nodeUserResource) Read(ctx context.Context, req resource.ReadRequest, r
 	}
 
 	// Convert API response to Terraform model
-	err = tfutils.AnyMapToModel(ctx, result, &data)
+	err = tfutils.AnyMapToModel(ctx, result, &data.NodeUserModel)
 	if err != nil {
 		resp.Diagnostics.AddError("Failed to build response from API result", err.Error())
 		return
 	}
+	data.clearPassword()
 
 	// Save updated data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
 func (r *nodeUserResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
-	var data resource_node_user.NodeUserModel
+	var data nodeUserResourceModel
+	var passwordWo types.String
 
-	// Read Terraform plan data into the model
+	// Read Terraform plan data into the model, and the write-only password,
+	// which only the configuration holds: the update replaces the whole
+	// resource, so it always sends the password
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &data)...)
+	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("password_wo"), &passwordWo)...)
 
 	if resp.Diagnostics.HasError() {
 		return
 	}
 
-	err := tfutils.FillMissingValues(ctx, &data)
-	if err != nil {
-		resp.Diagnostics.AddError("Error filling missing values", err.Error())
-		return
-	}
+	ctx = tfutils.MaskSecrets(ctx, data.Spec.Password.ValueString(), passwordWo.ValueString())
 
-	reqBody, err := tfutils.ModelToAnyMap(ctx, &data)
+	reqBody, err := r.requestBody(ctx, &data, passwordWo)
 	if err != nil {
 		resp.Diagnostics.AddError("Error building request", err.Error())
 		return
@@ -196,18 +286,19 @@ func (r *nodeUserResource) Update(ctx context.Context, req resource.UpdateReques
 	}
 
 	// Convert API response to Terraform model
-	err = tfutils.AnyMapToModel(ctx, result, &data)
+	err = tfutils.AnyMapToModel(ctx, result, &data.NodeUserModel)
 	if err != nil {
 		resp.Diagnostics.AddError("Failed to build response from API result", err.Error())
 		return
 	}
+	data.clearPassword()
 
 	// Save updated data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
 func (r *nodeUserResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
-	var data resource_node_user.NodeUserModel
+	var data nodeUserResourceModel
 
 	// Read Terraform prior state data into the model
 	resp.Diagnostics.Append(req.State.Get(ctx, &data)...)
@@ -215,6 +306,8 @@ func (r *nodeUserResource) Delete(ctx context.Context, req resource.DeleteReques
 	if resp.Diagnostics.HasError() {
 		return
 	}
+
+	ctx = tfutils.MaskSecrets(ctx, data.Spec.Password.ValueString())
 
 	// Delete API call logic
 	tflog.Info(ctx, "Delete()::API request", map[string]any{
@@ -229,6 +322,8 @@ func (r *nodeUserResource) Delete(ctx context.Context, req resource.DeleteReques
 		"namespace": tfutils.StringValue(data.Metadata.Namespace),
 		"name":      tfutils.StringValue(data.Metadata.Name),
 	}, &result)
+
+	ctx = tfutils.MaskSecrets(ctx, tfutils.StringAt(result, "spec", "password"))
 
 	tflog.Info(ctx, "Delete()::API returned", map[string]any{
 		"path":      delete_rs_nodeUser,
